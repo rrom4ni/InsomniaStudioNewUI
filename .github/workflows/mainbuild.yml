@@ -16,7 +16,7 @@ jobs:
   windows-vst3:
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Find project and check the files belong together
         shell: pwsh
