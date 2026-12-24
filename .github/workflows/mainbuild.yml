@@ -1,0 +1,84 @@
+name: Build
+
+# Push this folder to a GitHub repository and the Windows VST3 is built for you.
+# Download it from: Actions > latest run > Artifacts > InsomniaStudio-win64-vst3
+#
+# CMakeLists.txt, Source/ and .github/ must be at the TOP of the repository (not inside an
+# extra "InsomniaStudio" folder). If the project is nested anyway, the "Find project" step
+# below locates it; if the files are from different versions, the check step says exactly which.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows-vst3:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find project and check the files belong together
+        shell: pwsh
+        run: |
+          $cm = Get-ChildItem -Recurse -Filter CMakeLists.txt -File |
+                Where-Object { (Select-String -Path $_.FullName -Pattern 'juce_add_plugin' -Quiet) } |
+                Select-Object -First 1
+          if (-not $cm) {
+            Write-Host "No CMakeLists.txt with juce_add_plugin found. Files in the repository:"
+            Get-ChildItem -Recurse -File | Where-Object { $_.FullName -notmatch '[\\/]\.git[\\/]' } | ForEach-Object { $_.FullName.Substring($PWD.Path.Length) }
+            throw "CMakeLists.txt is missing - upload the whole contents of the ZIP, including CMakeLists.txt."
+          }
+          $root = $cm.DirectoryName
+          Write-Host "Project folder: $root"
+          "PROJECT_DIR=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $text = Get-Content -Raw $cm.FullName
+          $missing = @()
+          foreach ($f in Get-ChildItem (Join-Path $root 'Source') -Filter *.cpp -File) {
+            if ($text -notmatch [regex]::Escape($f.Name)) { $missing += $f.Name }
+          }
+          foreach ($f in 'Resources/Fonts/BarlowCondensed-SemiBold.ttf','Resources/Fonts/BarlowCondensed-Medium.ttf') {
+            if (-not (Test-Path (Join-Path $root $f))) { $missing += $f }
+          }
+          if ($missing.Count -gt 0) {
+            throw ("CMakeLists.txt is out of date or files are missing (not listed / not found: " + ($missing -join ', ') + "). Replace ALL files in the repository with the newest ZIP.")
+          }
+
+      - name: Configure
+        run: cmake -S "$env:PROJECT_DIR" -B build -G "Visual Studio 17 2022" -A x64
+
+      - name: Build VST3 (Release)
+        run: cmake --build build --config Release --target InsomniaStudio_VST3 --parallel
+
+      - name: Package
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "build/InsomniaStudio_artefacts/Release/VST3/Insomnia Studio.vst3" `
+                           -DestinationPath InsomniaStudio-win64-vst3.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: InsomniaStudio-win64-vst3
+          path: InsomniaStudio-win64-vst3.zip
+
+  engine-tests:
+    # Runs the DSP / preset / import / converter tests (137 checks) on Linux.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find project
+        run: |
+          cm=$(grep -rl --include=CMakeLists.txt juce_add_plugin . | head -n1)
+          test -n "$cm" || { echo "CMakeLists.txt not found - upload the whole ZIP contents"; find . -path ./.git -prune -o -type f -print; exit 1; }
+          echo "PROJECT_DIR=$(dirname "$cm")" >> "$GITHUB_ENV"
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev \
+            libfreetype-dev libfontconfig1-dev libgl1-mesa-dev xvfb
+      - name: Configure
+        run: cmake -S "$PROJECT_DIR" -B build -DCMAKE_BUILD_TYPE=Release -DINSOMNIA_BUILD_TESTS=ON
+      - name: Build tests
+        run: cmake --build build --target InsomniaTests --parallel
+      - name: Run tests
+        run: xvfb-run -a ./build/InsomniaTests_artefacts/Release/InsomniaTests
